@@ -1,0 +1,10 @@
+build/
+out-ollvm/
+obj/
+libs/
+dist/*.7z
+dist/void_daemon
+hook_blob.h
+voidnet_dex.h
+*.apk
+*.log
