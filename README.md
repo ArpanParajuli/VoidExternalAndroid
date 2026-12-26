@@ -1,138 +1,116 @@
-# VoidExternalAndroid — Architecture & Safeguard Documentation
+# VoidExternalAndroid
 
-`voidexternal` builds `void_daemon` (`sys_perf_d`), a standalone `arm64-v8a` Android PIE native daemon for out-of-process memory inspection, standalone SurfaceFlinger EGL rendering, passive `evdev` input observation, and cryptographically bound session authorization.
+**Author:** Arpan Parajuli ([@ArpanParajuli](https://github.com/ArpanParajuli))  
+**Target Architecture:** Android `arm64-v8a` (Android 8.0+ / 4 KB & 16 KB page-size kernels)
 
-This document describes the system architecture, runtime isolation model, cryptographic controls, and build-time hardening safeguards.
+I built **VoidExternalAndroid** (`void_daemon` / `sys_perf_d`) as an out-of-process Android native tool focused on **safe memory reading, clean process isolation, crash-safe teardown, and strong anti-tamper protection**. Instead of modifying app APKs or leaving traces inside a target process using heavy injection/debugging, everything runs from a separate privileged background daemon with strict safeguards at every layer.
+
+---
+
+## Why I Built This (In Simple Words)
+
+Most Android external tools fail on newer phones or get flagged quickly for a few common reasons:
+1. They use `ptrace`, which immediately marks `TracerPid != 0` inside the target app.
+2. They blindly read memory without checking if a page is actually backed in RAM, which triggers guard/trap-page detectors.
+3. They break on Play Store Split-APKs (`extractNativeLibs=false`) or Android 15+ 16 KB page devices because they assume fixed `4 KB` pages and `offset == 0` mappings.
+4. They leak their file path, target PID, API URLs, or TLS details in `/proc/<pid>/cmdline`, or route traffic through system HTTP proxies.
+5. They grab `/dev/input` exclusively (freezing user touches) or leave broken hooks behind if the daemon crashes.
+
+I designed this architecture to solve all of those cleanly.
 
 ---
 
 ## System Architecture
 
 ```mermaid
-flowchart TB
-    Start["start.sh / Launcher (UID 0)"] -->|"SELinux permissive / exec dir probe"| Daemon["void_daemon (sys_perf_d, PIE arm64)"]
+flowchart LR
+    Launcher["Launcher / start.sh (Root)"] -->|"Starts & cleans env"| Daemon["void_daemon (sys_perf_d)"]
 
-    subgraph Startup["Startup & Process Hygiene (main.cpp)"]
-        Daemon --> Scrub["unlink(argv[0]) + scrub argv[0..N] + PR_SET_NAME"]
-        Scrub --> Dump["PR_SET_DUMPABLE=0 + RLIMIT_CORE=0"]
-        Dump --> Signals["SIGTERM/SIGINT + Fault sigaction (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGHUP)"]
+    subgraph Core["Process & Signal Safety"]
+        Daemon --> Hygiene["Unlink binary + wipe argv + PR_SET_DUMPABLE=0"]
+        Hygiene --> Watchdog["Top-app & PID watchdog + Fault sigaction cleanup"]
     end
 
-    subgraph Memory["Out-of-Process Memory Subsystem (reader.h)"]
-        Pagemap["/proc/<pid>/pagemap (fail-closed range check)"] -->|"bit 63 == 1 across all OS pages"| SyscallRW["SYS_process_vm_readv / SYS_process_vm_writev"]
-        SyscallRW -->|"ENOSYS / EPERM / EACCES fallback"| ProcMem["/proc/<pid>/mem (pread64 / one-shot O_RDWR pwrite64)"]
-        ElfRes["Two-Pass ELF Resolver (Split-APK + DT_SONAME + sysconf page size)"] --> SyscallRW
+    subgraph Mem["Safe Memory Layer (reader.h)"]
+        Pagemap["/proc/<pid>/pagemap (Fail-Closed Check)"] -->|"Only if page is in RAM"| RW["process_vm_readv / writev"]
+        RW -->|"Fallback on EPERM/EACCES"| ProcMem["/proc/<pid>/mem (pread64 / pwrite64)"]
+        Split["Split-APK + 16KB ELF Finder"] --> RW
     end
 
-    subgraph Auth["Cryptographic Auth & Anti-Tamper (auth.h / auth_core.cpp)"]
-        Shield["shield_tick(): TracerPid + /proc/self/maps scan + pubkey FNV-1a check"] -->|"passes"| Shares["Rolling Split-Share State (esp_a/b, aim_a/b, share_seq)"]
-        VoidNet["app_process + VoidNet.java (stdin wire, Proxy.NO_PROXY, SPKI SHA-256)"] -->|"Ed25519 + void-otp-v1 SHA-512"| Shares
-        SeedGen["gen_seal_cfg.mjs (SERVER_ED25519_SEED)"] -->|"compile-time consteval splitmix64 masks"| Shares
+    subgraph Security["Auth, Network & Build Lock"]
+        Dex["VoidNet.java via app_process (stdin only)"] -->|"Proxy.NO_PROXY + SPKI Pinning"| Verify["Ed25519 + SHA-512 OTP Unmask"]
+        Verify --> Shares["Rolling Split-Share State + OLLVM"]
     end
 
-    subgraph UI["Display & Passive Input (render.h / ANativeWindowCreator.h / input.h)"]
-        Layer["SurfaceFlinger Layer (ANativeWindow)"] --> EGL["EGL + OpenGL ES 3.0 (GLES 2.0 fallback)"]
-        Evdev["/dev/input/event* passive reader (no EVIOCGRAB)"] -->|"Protocol B/A + ROTATION_0..270"| EGL
+    subgraph Display["Overlay & Touch (render.h / input.h)"]
+        SF["SurfaceFlinger ANativeWindow (GLES 3.0/2.0)"]
+        Touch["Passive /dev/input reader (no EVIOCGRAB)"] --> SF
     end
 
-    Startup --> Memory
-    Startup --> Auth
-    Startup --> UI
+    Core --> Mem
+    Core --> Security
+    Core --> Display
 ```
 
 ---
 
-## Repository Layout
+## What Safeguards It Uses & What It Avoids
 
-| Component | Responsibility |
+### 1. Memory Reading & Guard-Page Protection (`reader.h`)
+- **Avoids `ptrace` attachment (`TracerPid` stays `0`):** The daemon never calls `PTRACE_ATTACH` or `PTRACE_SEIZE`, so the target process never sees an attached debugger.
+- **Avoids trap/canary page faults (Fail-Closed `pagemap` guard):** Before reading or writing any address range, `page_present_range()` checks `/proc/<pid>/pagemap` bit `63` across **every** page in the range. Unbacked decoy/trap pages are skipped automatically (`0` read), and if `pagemap` itself cannot be opened, the daemon logs an error and **refuses to run blind** instead of risking a trap fault.
+- **Handles SELinux / kernel `vm_readv` restrictions:** Uses `SYS_process_vm_readv` / `SYS_process_vm_writev` first (keeping zero idle `/proc/<pid>/mem` file descriptors open) and automatically falls back to `/proc/<pid>/mem` (`pread64` / one-shot `pwrite64`) on `ENOSYS`, `EPERM`, or `EACCES`.
+- **Supports Split APKs & Android 15+ 16 KB pages:** Queries `sysconf(_SC_PAGESIZE)` at runtime (supporting both `4 KB` and `16 KB` kernels) and includes a two-pass ELF resolver (`libil2cpp.so` named maps + `.apk` ZIP-mapped `PT_LOAD` / `DT_SONAME` / `.dynstr` checks) without fixed `off == 0` or 32-line map limits.
+
+### 2. Process Hygiene & Crash Protection (`main.cpp`, `dist/start.sh`)
+- **Hides binary path & target PID:** On startup, the daemon unlinks its staged binary from disk (`unlink(argv[0])`), wipes `argv[1..argc-1]`, overwrites `argv[0]` with `sys_perf_d`, and renames the process via `prctl(PR_SET_NAME)`. `/proc/<pid>/cmdline` never leaks where it ran from or which PID it opened.
+- **Blocks core dumps & memory dumps of the daemon itself:** Sets `PR_SET_DUMPABLE = 0` and `RLIMIT_CORE = {0, 0}`.
+- **Crash-safe remote cleanup:** Installs `sigaction` handlers for `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, and `SIGHUP` (guarded by `std::atomic_flag`) alongside `SIGTERM`/`SIGINT` so remote state/slots are restored cleanly before exiting if anything faults.
+- **Auto background pause & stop:** Watches `/proc/<pid>/cgroup` (`top-app`) and `oom_score_adj` at 4 Hz—clearing the overlay when the target goes to background and exiting cleanly if the target closes.
+
+### 3. Network Isolation, Crypto Binding & Anti-Tamper (`auth.h`, `auth_core.cpp`, `VoidNet.java`, `gen_seal_cfg.mjs`)
+- **Blocks proxy/MITM interception & cmdline leaks:** Network calls run through an ephemeral DEX helper (`VoidNet.java`) via `/system/bin/app_process` (`0600` file, unlinked immediately after use). The URL and pins travel strictly through `stdin` (not `argv`), HTTP redirects and system proxies are blocked (`Proxy.NO_PROXY`), and certificates are checked against pinned **SHA-256 SPKI hashes**.
+- **Ed25519 + one-time-pad session unmasking (`void-otp-v1`):** Even if someone patches a branch, server keys (`m1`/`m2`) are masked with SHA-512 (`nonce | sig | lease`) plus Ed25519 verification residue and compile-vs-runtime public key FNV-1a checksums (`fold_pub_ct` vs `fold_pub_rt`). Tampering silently corrupts the recovered state instead of allowing a bypass.
+- **Rolling split-shares & tamper watchdog (`shield_tick()`):** Runtime keys never stay static in one variable—they stay split across two atomic shares (`a ^ b`) re-randomized continuously via `/dev/urandom`, while checking `/proc/self/status` (`TracerPid`) and `/proc/self/maps` (`frida`, `gum-js`, `xposed`, `lsposed`, `substrate`). Detection wipes shares and triggers `__builtin_trap()`.
+- **Compile-time sealing (`gen_seal_cfg.mjs`) & OLLVM hardening (`build_ollvm.bat`):** Build constants are derived from `SERVER_ED25519_SEED.txt` via SHA-512 and `consteval` `splitmix64` mixing, strings use `oxorany` stack decryption + rotating XOR keys, and release binaries compile with `-fvisibility=hidden`, `-Wl,--strip-all`, 16 KB ELF alignment, and OLLVM (`-bcf -sub -sobf -split`).
+
+### 4. Safe Display Overlay & Non-Blocking Touch (`render.h`, `input.h`)
+- **Standalone SurfaceFlinger rendering:** Uses `ANativeWindowCreator` (`ANativeWindow`) with automatic OpenGL ES 3.0 -> 2.0 fallback for older GPUs and optional secure-surface privacy flags.
+- **Passive touch observation (`no EVIOCGRAB`):** Reads `/dev/input/event*` passively using Linux Protocol B (`ABS_MT_SLOT`) and Protocol A fallback across all 4 display rotations (`ROTATION_0..270`), so real app/game touch input is never blocked or delayed.
+
+---
+
+## Key Benefits
+
+| Area | Benefit |
 |---|---|
-| `main.cpp` | Entry point, process hygiene, foreground/liveness watchdogs, fault-signal cleanup, worker orchestration |
-| `reader.h` | Fail-closed `pagemap` guard, `process_vm_readv`/`writev` + `/proc/<pid>/mem` fallback, Split-APK & 16 KB page ELF base resolver |
-| `hook.h` / `hook.S` / `hook_blob.h` | Out-of-process slot dispatch lifecycle, `rwxp` scratch allocation, atomic clean restore on shutdown or fault signal |
-| `auth.h` / `auth_core.cpp` | Ed25519 lease verification, OTP mask unsealing, rolling XOR split-shares, `TracerPid` & `/proc/self/maps` anti-tamper |
-| `tools/gen_seal_cfg.mjs` | Build-time generator deriving `VOID_COMPILE_ESP` / `VOID_COMPILE_AIM` from `SERVER_ED25519_SEED.txt` via SHA-512 |
-| `java/VoidNet.java` / `java/VoidClip.java` | Platform-TLS HTTPS client (`Proxy.NO_PROXY` + SPKI pinning) and UID-dropped clipboard reader compiled to XOR-packed DEX |
-| `auth_dex.bat` / `voidnet_dex.h` | Compiles Java helpers with `javac`/`d8` and embeds XOR-encoded bytecode (`kNetDex`) |
-| `render.h` / `ANativeWindowCreator.h` | Standalone SurfaceFlinger `ANativeWindow` creation, EGL context negotiation (ES 3.0 -> ES 2.0), secure-layer toggle |
-| `input.h` | Passive `evdev` multi-touch observer (`Protocol B` + `Protocol A` fallback) with display-rotation transforms |
-| `gui.h` / `theme.h` / `esp.h` | ImGui presentation layer, theme styling, and coordinate math workers |
-| `jni/Android.mk` / `jni/Application.mk` | NDK build definitions (`arm64-v8a`, `android-26`, static STL, PIE, OLLVM flags, 16 KB ELF alignment) |
-| `build.bat` / `build_ollvm.bat` | Standard NDK release script and OLLVM obfuscated build script |
-| `dist/start.sh` / `dist/stop.sh` | Target staging script (`noexec` directory probing, clean termination, log inspection) |
+| **Stealth** | Zero `ptrace` (`TracerPid=0`), fail-closed `pagemap` trap guard, wiped `cmdline`, unlinked binary, anti-dump flags |
+| **Stability** | Crash `sigaction` cleanup restores remote state automatically; top-app watchdog prevents background artifacts |
+| **Device Support** | Works across `4 KB` & `16 KB` kernels, Split-APKs, `noexec` mounts (`start.sh` dir probing), and ES 2.0/3.0 GPUs |
+| **Anti-Crack Security** | No single-boolean auth bypass; SPKI-pinned `Proxy.NO_PROXY` transport, Ed25519 + OTP masking, split-shares, OLLVM |
 
 ---
 
-## Memory Access & Compatibility Safeguards (`reader.h`)
+## Project Files
 
-1. **Zero `ptrace` Attachment:** All remote reads and writes avoid `PTRACE_ATTACH` and `PTRACE_SEIZE`, keeping target `TracerPid` untouched at `0`.
-2. **Fail-Closed `/proc/<pid>/pagemap` Guard:**
-   - `Target::open()` opens `/proc/<pid>/pagemap` once (`O_RDONLY | O_CLOEXEC`). If `open` fails, it emits `RD_ERR` (`PerfMem`, active even under `VOID_RELEASE=1`) and fails closed (`return false`) so no unguarded reads occur.
-   - `page_present_range(addr, len)` verifies bit `63` (`PAGE_PRESENT`) across every OS page spanning `[addr, addr + len)` before `vm_read()` or `vm_write()` touches target memory. Unbacked pages, overflow ranges, and `pread64` failures return `0`/`false`, avoiding accidental page faults on unbacked trap/canary mappings.
-3. **Runtime Page-Size Awareness:** `page_size()` queries `sysconf(_SC_PAGESIZE)` once (falling back to `0x1000` only if invalid) so both `pagemap` slot indexing and ELF segment alignment stay accurate on `4 KB` and Android 15+ `16 KB` page-size kernels.
-4. **Resilient Remote I/O with Strict Fallback Scope:**
-   - Reads try `SYS_process_vm_readv` first (holding zero open `/proc/<pid>/mem` file descriptors between frames) and fall back to short-lived `ensure_mem()` -> `pread64()` -> `drop_mem()` on `ENOSYS`, `EPERM`, or `EACCES`.
-   - Writes check `page_present_range()`, try `SYS_process_vm_writev` first, and fall back to a one-shot `open("/proc/<pid>/mem", O_RDWR | O_CLOEXEC)` -> `pwrite64()` -> `close()` only when rejected by `ENOSYS`, `EPERM`, or `EACCES`.
-5. **Two-Pass Split-APK ELF Base Resolution (`module_base`):**
-   - **Pass 1 (Named Mappings):** Loads all `/proc/<pid>/maps` entries matching the module name dynamically (`std::vector<MapEnt>`, removing any 32-entry limit and allowing `off != 0`) and verifies `PT_LOAD` `PF_X` layout against executable `r-x` segments.
-   - **Pass 2 (Split-APK / ZIP Fallback):** Scans readable `.apk` mappings when `extractNativeLibs=false` omits standalone `.so` names, validating `PT_LOAD` + `PF_X` plus `DT_DYNAMIC` (`DT_SONAME` match and `.dynstr` symbol verification). Supports `ET_DYN` `EM_AARCH64` headers even when ELF magic bytes `0..3` are zeroed.
+- `main.cpp` — Daemon entry, process/cmdline hygiene, watchdogs, fault cleanup handlers
+- `reader.h` — Fail-closed `pagemap`, `process_vm_readv`/`writev`, `/proc/<pid>/mem` fallback, Split-APK & 16 KB ELF resolver
+- `auth.h`, `auth_core.cpp`, `java/VoidNet.java`, `java/VoidClip.java` — Cryptographic auth, SPKI pinning, split-share shield, UID-dropped clipboard helper
+- `tools/gen_seal_cfg.mjs`, `auth_dex.bat`, `hook.bat` — Compile-time seed sealing and DEX/trampoline packaging
+- `render.h`, `ANativeWindowCreator.h`, `input.h`, `gui.h`, `theme.h` — SurfaceFlinger EGL renderer and passive `evdev` input
+- `jni/Android.mk`, `jni/Application.mk`, `build.bat`, `build_ollvm.bat` — NDK & OLLVM build scripts
+- `dist/start.sh`, `dist/stop.sh` — Root staging, SELinux/directory fallback launcher, clean shutdown
 
 ---
 
-## Process Hygiene & Fault Safety (`main.cpp`, `dist/start.sh`)
-
-1. **Binary & Argument Scrubbing:** Right after capturing the target PID, `main.cpp` calls `unlink(argv[0])`, zeroes `argv[1..argc-1]`, overwrites `argv[0]` with `sys_perf_d`, and sets `prctl(PR_SET_NAME, "sys_perf_d")`. Neither `/proc/<pid>/cmdline` nor the staging path exposes the executable path or target PID while running.
-2. **Core-Dump & Attach Suppression:** Calls `prctl(PR_SET_DUMPABLE, 0)` and sets `RLIMIT_CORE` to `{0, 0}` at startup.
-3. **Foreground & Liveness Watchdog:** Polls target `/proc/<pid>/cmdline` plus `/proc/<pid>/cgroup` (`top-app`) and `oom_score_adj` at 4 Hz. When the target exits, the daemon shuts down cleanly; when backgrounded, the overlay clears to transparent and pauses worker activity.
-4. **Crash-Safe Cleanup Signals:** Besides `SIGTERM` and `SIGINT`, `main.cpp` installs a `sigaction` handler across `SIGSEGV`, `SIGABRT`, `SIGBUS`, `SIGILL`, and `SIGHUP` guarded by `std::atomic_flag g_faulting` so remote hook slots and file descriptors are restored cleanly via `_exit(128 + sig)` instead of leaving dangling pointers or looping on secondary faults.
-5. **Resilient Staging (`dist/start.sh`):** Unsets foreign `LD_PRELOAD`/`LD_LIBRARY_PATH`/`LD_DEBUG` variables, attempts `setenforce 0 2>/dev/null || true` after confirming `uid=0`, probes writable executable directories (`/data/local/tmp`, `/data/local`, `/dev`, `/data/adb`, `/data/misc`) to survive `noexec` mounts, launches detached (`setsid` / `HUP` trap), and cleans up temporary files after execution.
-
----
-
-## Cryptographic Auth, Network Isolation & Anti-Tamper (`auth.h`, `auth_core.cpp`, `VoidNet.java`)
-
-1. **Zero-Cmdline Stdin HTTPS Transport (`VoidNet.java`):**
-   - Network helpers are compiled into DEX and stored XOR-encoded (`0x5A ^ (i & 0xFF)`) in `voidnet_dex.h`. At runtime `auth.h` unpacks the DEX into a `0600` file, executes it through `/system/bin/app_process` (fallback `dalvikvm`), and unlinks the file immediately after `waitpid` (with a `SIGKILL` timeout).
-   - `auth_core.cpp` passes `<https url>\n<spki pins>\n<json body>` over `stdin` instead of command-line arguments so endpoints and pins never leak via `/proc/<pid>/cmdline`.
-   - `VoidNet.java` forces `Proxy.NO_PROXY`, disables HTTP redirects, enforces strict HTTPS, and computes SHA-256 over server chain SPKI public keys—returning exit code `3` and aborting if no pin matches.
-2. **Privately Dropped Clipboard Helper (`VoidClip.java`):** Forks and drops privileges (`setgroups`, `setgid`, `setuid` to the target app UID/GID) before reading clipboard contents over `app_process`, keeping root isolated from Binder service calls.
-3. **Ed25519 Signature & One-Time-Pad Masking:**
-   - Responses are verified locally in C++ against the pinned Ed25519 server public key (`vcrypto`).
-   - Session unlock material (`m1`, `m2`) is masked server-side and recovered through `void-otp-v1` (SHA-512 over challenge nonce, base64url signature, lease payload) XORed with curve verification residue (`d0`/`d1`) and compile-vs-runtime public key FNV-1a checksum diffs (`fold_pub_ct` vs `fold_pub_rt`). Tampering with the embedded public key or skipping curve checks silently corrupts the recovered runtime keys rather than relying on a single boolean branch.
-4. **Compile-Time Secret & Constant Sealing (`gen_seal_cfg.mjs`):**
-   - `gen_seal_cfg.mjs` derives 64-bit build constants (`VOID_COMPILE_ESP`, `VOID_COMPILE_AIM`) from `SERVER_ED25519_SEED.txt`. Headers mask constants at compile time via `consteval` `splitmix64` transforms keyed per symbol ID.
-   - URLs/endpoints (`api_base()`) use position-dependent XOR with `0x9d` stride and rotating 16-byte key schedule, paired with `oxorany` stack decryption for sensitive paths and `/proc` strings.
-5. **Continuous Integrity Tick & Split-Share Rotation (`shield_tick()`):**
-   - Inspects `/proc/self/status` (`TracerPid != 0`) and `/proc/self/maps` (`frida`, `gum-js`, `xposed`, `lsposed`, `substrate`), and verifies `fold_pub_rt == fold_pub_ct`.
-   - Rotates active runtime keys across two split-shares (`esp_a ^ esp_b`, `aim_a ^ aim_b`) using `/dev/urandom` (`rand_u64()`) and sequence fencing (`share_seq`). On tamper detection, shares are overwritten with random noise, auth state clears, and `__builtin_trap()` halts execution.
-
----
-
-## Display Compositing & Passive Input (`render.h`, `input.h`)
-
-1. **Standalone Layer Rendering:** Uses `Bzi-Han/AndroidSurfaceImgui` (`ANativeWindowCreator`) to create a standalone SurfaceFlinger window (`"SurfaceOverlay"`), applies `EGL_NATIVE_VISUAL_ID` geometry, toggles secure display flags (`vgui::setSecure`) when streamer privacy mode is enabled, and negotiates OpenGL ES 3.0 with automatic ES 2.0 fallback.
-2. **Non-Blocking Evdev Touch Observer (`input.h`):** Never calls `EVIOCGRAB`, so Android's `InputReader` and underlying apps receive uninterrupted touch events. Tracks Linux multi-touch Protocol B (`ABS_MT_SLOT` + `ABS_MT_TRACKING_ID`) with Protocol A fallback, dynamically rescans `/dev/input/event*` every 500 ms for hot-plugged touch devices, and maps raw portrait panel coordinates across `ROTATION_0`, `ROTATION_90`, `ROTATION_180`, and `ROTATION_270`.
-
----
-
-## Build & Toolchain Hardening (`jni/Android.mk`, `jni/Application.mk`)
-
-1. **ELF & ABI Targets:** Targets `arm64-v8a` (`APP_PLATFORM := android-26`, `APP_STL := c++_static`), PIE (`-fPIE -pie`), `-fvisibility=hidden`, `-fno-strict-aliasing`, and `-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=4096` for Android 15+ 16 KB segment congruence alongside legacy `GNU_RELRO` compatibility.
-2. **Release & OLLVM Profiles:**
-   - Standard build (`build.bat`): NDK build generating `hook_blob.h` (`hook.bat`), `voidnet_dex.h` (`auth_dex.bat`), and `seal_cfg.mk` (`gen_seal_cfg.mjs`). Output: `libs\arm64-v8a\void_daemon`.
-   - Hardened OLLVM release (`build_ollvm.bat`): Compiles with `-DVOID_RELEASE=1`, `-Wl,--strip-all`, bogus control flow, instruction substitution, string encryption, and basic-block splitting (`-mllvm -bcf -mllvm -sub -mllvm -sobf -mllvm -split`). Output: `out-ollvm\libs\arm64-v8a\void_daemon` (copied to `libs\arm64-v8a\void_daemon`).
-
----
-
-## Build & Lifecycle Commands
-
-Prerequisites: Android NDK (or OLLVM NDK via `OLLVM_NDK`), JDK + Android SDK `d8`, and Node.js (`SERVER_ED25519_SEED.txt` present).
+## Build & Run
 
 ```bat
 cd voidexternal
 build_ollvm.bat
 ```
 
-On a rooted target device (`Magisk`, `KernelSU`, or `APatch`):
+On a rooted device (`Magisk`, `KernelSU`, or `APatch`):
 
 ```sh
 su -c "sh /sdcard/Download/voidextenral/start.sh"
